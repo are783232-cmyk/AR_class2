@@ -1,0 +1,720 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>공원 AR</title>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.181.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.181.0/examples/jsm/",
+      "locar": "https://unpkg.com/locar@0.2.12/dist/locar.es.js"
+    }
+  }
+  </script>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: #000;
+      overflow: hidden;
+      font-family: sans-serif;
+    }
+
+    /* z-index: LocAR 3D 캔버스가 999 이므로 화면 UI 는 그보다 크게 둡니다 */
+    #status {
+      position: fixed;
+      top: 15px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2000;
+      padding: 10px 16px;
+      color: white;
+      background: #222c;
+      border-radius: 20px;
+      font-size: 13px;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
+    #startButton {
+      display: none;
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 2000;
+      padding: 16px 26px;
+      border: 0;
+      border-radius: 12px;
+      background: white;
+      font-size: 17px;
+    }
+
+    #soundButton {
+      display: none;
+      position: fixed;
+      top: 60px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2000;
+      padding: 10px 18px;
+      border: 0;
+      border-radius: 20px;
+      background: white;
+      color: #222;
+      font-size: 14px;
+      font-weight: bold;
+      touch-action: manipulation;
+    }
+
+    #controls {
+      position: fixed;
+      bottom: 25px;
+      left: 0;
+      right: 0;
+      z-index: 2000;
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+    }
+
+    #controls button {
+      padding: 10px 16px;
+      border: 0;
+      border-radius: 20px;
+      background: #000;
+      color: white;
+      font-size: 13px;
+      white-space: nowrap;
+      touch-action: manipulation;
+    }
+  #settings {position:fixed; bottom:75px; left:10px; right:10px; z-index:2100; background:#222e; color:white; padding:14px; border-radius:14px; max-height:55vh; overflow:auto; font-size:13px;}
+    #settings label {display:grid;grid-template-columns:105px 1fr 55px;align-items:center;gap:8px;margin:8px 0;}
+    #settings input {width:100%;min-width:0;} #settings button {padding:9px;margin:3px;border:0;border-radius:8px;} #settings button.selected {background:#a8e6cf;}
+  
+    #gestureLayer {position:fixed; inset:0; z-index:1500; touch-action:none;}
+    #gestureHint {position:fixed; bottom:85px; left:50%; transform:translateX(-50%); z-index:1900; color:white; background:#222d; padding:8px 12px; border-radius:12px; font-size:12px; text-align:center; pointer-events:none; width:max-content; max-width:90%;}
+    #controls {gap:6px; flex-wrap:wrap; pointer-events:none;} #controls button {pointer-events:auto; padding:10px 12px;}
+    #controls button.selected {background:#a8e6cf;color:#222;}
+  </style>
+</head>
+
+<body>
+
+  <div id="status">AR 준비 중...</div>
+
+  <button id="startButton">카메라 시작</button>
+  <button id="soundButton">소리 켜기</button>
+
+  <div id="gestureLayer"></div>
+  <div id="gestureHint">책상 또는 의자를 터치해 선택</div>
+  <div id="controls">
+    <button id="pickDesk">책상</button><button id="pickChair">의자</button>
+    <button id="toggleSettings">배치 / 크기 조절</button>
+    <button id="reset">초기화</button>
+  </div>
+
+  <section id="settings" hidden></section>
+  <script type="module">
+
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import * as LocAR from "locar";
+
+    const status = document.getElementById("status");
+    const startButton = document.getElementById("startButton");
+    const soundButton = document.getElementById("soundButton");
+
+
+    // ▼▼▼ 이 오브젝트의 위치: GPS 측정 페이지에서 구한 평균 위도(lat), 경도(lng)를 넣으세요 ▼▼▼
+    const OBJECT_LAT = 36.8502116;
+    const OBJECT_LNG = 127.1513061;
+
+    // 설정 제일중요!!!!!!!
+    const cfg = {
+      deskFile: "./탁상.gltf", // 책상 파일
+      chairFiles: ["./1인의자.gltf", "./의자2.gltf", "./1층소파.gltf"],
+      deskSize: 1.4, chairSize: 0.9,
+      deskX: 0, deskZ: 0, deskY: 0, deskRotation: 0,
+      chairX: 0, chairZ: 0.85, chairY: 0, chairRotation: 0,
+      imageWidth: 3.0, videoWidth: 3.0,
+      imageFile: "./배경이미지.webp", // 이미지 변경시 여기!
+      videoFile: "./배경영상.mp4", // 영상 변경시 여기!!!
+
+      // modelSize: 5.0,       // 모델의 가장 긴 변을 이 길이(m)로 자동 맞춤 (마커 버전과 같은 방식)
+      eyeHeight: 1.4,       // 폰을 든 높이(m) 사람의 시선값!!! 
+      lift: 0.0,            // 바닥에서 오브젝트를 띄우는 높이(m). 0 이면 바닥에 닿는다!!! 피하자!!! 파묻힐 수 있음!
+
+      // panelWidth: 3.0,      // 이미지/영상 가로 길이(m)
+      panelGap: 0.15,       // 영상과 이미지 사이 간격(m)
+      panelOffset: 1.2,     // 오브젝트와 같이 있을 때, 이미지와 영상이 우측으로 표출되는 거리(m)
+
+      loadRadius: 30,       // 이 거리(m) 안이면 glb/이미지 불러오기
+      unloadRadius: 50,     // 이 거리(m) 밖이면 제거 (깜빡임 방지 여유)
+      videoRadius: 15,      // 이 거리(m) 안의 가장 가까운 오브젝트 1개만 영상 재생
+
+      gpsMinAccuracy: 30,   // 오차가 이 값(m)보다 큰 GPS 값은 무시
+      gpsMinDistance: 2     // 거리(m) 미만 이동은 위치 갱신 안 함
+    };
+
+    const defaults = {...cfg};
+    let selectedChair = 0;
+    let app = null;
+    let locar = null;
+    let objects = [];
+    const active = new Map();   // id -> 화면에 올라간 오브젝트 정보
+    let user = null;            // LocAR 가 채택한 위치
+    let rawAccuracy = null;     // 필터 전 GPS 오차 (화면 표시용)
+    let started = false;
+    let starting = false;
+
+    const gltfLoader = new GLTFLoader();
+    const textureLoader = new THREE.TextureLoader();
+
+    const videoState = { id: null, video: null, texture: null, plane: null };
+    let soundEnabled = false;
+
+    const camWorld = new THREE.Vector3();
+    const objWorld = new THREE.Vector3();
+
+
+    // 유틸
+    function num(v) {
+      if (v === null || v === undefined || v === "") return NaN;
+      return Number(v);
+    }
+
+    function distanceM(lat1, lng1, lat2, lng2) {
+      const R = 6371000, rad = Math.PI / 180;
+      const dLat = (lat2 - lat1) * rad, dLng = (lng2 - lng1) * rad;
+      const a = Math.sin(dLat / 2) ** 2 +
+                Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLng / 2) ** 2;
+      return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function disposeObject(root) {
+      root.traverse((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) {
+          const mats = Array.isArray(child.material) ? child.material : [child.material];
+          mats.forEach((m) => {
+            Object.keys(m).forEach((k) => {
+              if (m[k] && m[k].isTexture) m[k].dispose();
+            });
+            m.dispose();
+          });
+        }
+      });
+    }
+
+    // 상단 상태 표시
+    function renderStatus() {
+      const parts = [];
+
+      if (rawAccuracy === null) {
+        parts.push("GPS 찾는 중...");
+      } else {
+        parts.push("GPS 오차 " + rawAccuracy.toFixed(1) + "m" +
+                   (rawAccuracy > cfg.gpsMinAccuracy ? " (기준 초과)" : ""));
+      }
+
+      let nearest = null;
+      objects.forEach((o) => {
+        if (o.d !== undefined && (!nearest || o.d < nearest.d)) nearest = o;
+      });
+      if (nearest) parts.push("오브젝트 " + nearest.d.toFixed(1) + "m");
+
+      let missing = 0;
+      active.forEach((e) => {
+        if (e.fail.desk || e.fail.chair || e.fail.image || e.fail.video) missing++;
+      });
+      parts.push("표시 " + active.size + "/" + objects.length + (missing ? " 파일 없음" : ""));
+
+      status.textContent = parts.join(" · ");
+    }
+
+
+    // 영상
+    function clearVideo() {
+      if (videoState.video) {
+        videoState.video.pause();
+        videoState.video.removeAttribute("src");
+        videoState.video.load();
+      }
+      if (videoState.plane) {
+        if (videoState.plane.parent) videoState.plane.parent.remove(videoState.plane);
+        videoState.plane.geometry.dispose();
+        videoState.plane.material.dispose();
+      }
+      if (videoState.texture) videoState.texture.dispose();
+
+      const entry = active.get(videoState.id);
+      if (entry) { entry.videoPlane = null; entry.videoH = 0; layoutPanels(entry); }
+
+      videoState.id = null;
+      videoState.video = null;
+      videoState.texture = null;
+      videoState.plane = null;
+      soundButton.style.display = "none";
+    }
+
+    function updateSoundButton() {
+      soundButton.textContent = soundEnabled ? "소리 끄기" : "소리 켜기";
+    }
+
+    function startVideo(entry) {
+      if (videoState.id === entry.o.id) return;
+      clearVideo();
+
+      const video = document.createElement("video");
+      video.crossOrigin = "anonymous";
+      video.src = cfg.videoFile;
+      video.loop = true;
+      video.muted = !soundEnabled;   // 자동 재생을 위해 기본 음소거
+      video.playsInline = true;
+      video.preload = "auto";
+      video.setAttribute("playsinline", "");
+      video.setAttribute("webkit-playsinline", "");
+
+      videoState.id = entry.o.id;
+      videoState.video = video;
+
+      video.addEventListener("loadedmetadata", () => {
+        if (videoState.video !== video) return;           
+        if (!video.videoWidth || !video.videoHeight) {
+          entry.fail.video = true;
+          clearVideo();
+          return;
+        }
+
+        const texture = new THREE.VideoTexture(video);
+        texture.colorSpace = THREE.SRGBColorSpace;
+
+        const w = cfg.videoWidth;
+        const h = w * video.videoHeight / video.videoWidth;
+
+        const plane = new THREE.Mesh(
+          new THREE.PlaneGeometry(w, h),
+          new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide })
+        );
+
+        entry.videoPlane = plane;
+        entry.videoH = h;
+        plane.userData.aspect = video.videoHeight / video.videoWidth;
+        plane.userData.baseWidth = w;
+        entry.panels.add(plane);
+        layoutPanels(entry);
+
+        videoState.texture = texture;
+        videoState.plane = plane;
+
+        soundButton.style.display = "block";
+        updateSoundButton();
+
+        video.play().catch((error) => {
+          console.log("영상 재생 오류:", error);
+        });
+      });
+
+      video.addEventListener("error", () => {
+        if (videoState.video !== video) return;
+        entry.fail.video = true;      // 영상 없음: 건너뜀
+        clearVideo();
+      });
+
+      video.load();
+    }
+
+    soundButton.addEventListener("click", async () => {
+      if (!videoState.video) return;
+      soundEnabled = !soundEnabled;
+      videoState.video.muted = !soundEnabled;
+      updateSoundButton();
+      try { await videoState.video.play(); } catch (e) { console.log("영상 재생 오류:", e); }
+    });
+
+    function updateVideoTarget() {
+      let best = null;
+      active.forEach((e) => {
+        if (e.o.d <= cfg.videoRadius && !e.fail.video && (!best || e.o.d < best.o.d)) best = e;
+      });
+
+      const cur = videoState.id !== null ? active.get(videoState.id) : null;
+
+      if (cur && cur.o.d <= cfg.videoRadius + 5 && !cur.fail.video) {
+        if (best && best !== cur && best.o.d < cur.o.d - 3) startVideo(best);
+        return;
+      }
+
+      if (best) startVideo(best);
+      else clearVideo();
+    }
+
+
+    function layoutPanels(e) {
+      const base = cfg.lift;
+      const x = cfg.panelOffset;
+      for (const [plane, width, key] of [[e.imagePlane,cfg.imageWidth,"imgH"],[e.videoPlane,cfg.videoWidth,"videoH"]]) {
+        if (!plane) { e[key]=0; continue; }
+        plane.scale.setScalar(width / plane.userData.baseWidth);
+        e[key] = width * plane.userData.aspect;
+      }
+
+      if (e.imagePlane) {
+        e.imagePlane.position.set(x, base + e.imgH / 2, 0);
+      }
+      if (e.videoPlane) {
+        const below = e.imgH ? e.imgH + cfg.panelGap : 0;
+        e.videoPlane.position.set(x, base + below + e.videoH / 2, 0);
+      }
+    }
+
+    function addEntry(o) {
+      const root = new THREE.Group();      
+      const content = new THREE.Group();   
+      content.position.y = -cfg.eyeHeight;
+      root.add(content);
+
+      const panels = new THREE.Group();   
+      content.add(panels);
+
+      const entry = {
+        o, root, content, panels,
+        imagePlane: null, imgH: 0,
+        videoPlane: null, videoH: 0,
+        hasModel: false,                   
+        disposed: false,
+        fail: { desk: false, chair: false, image: false, video: false }
+      };
+
+
+      locar.add(root, o.lng, o.lat, 0);
+      active.set(o.id, entry);
+
+      // 책상과 의자를 독립적으로 로드
+      entry.models = {};
+      entry.tokens = {desk:0,chair:0};
+      loadModel(entry, "desk", cfg.deskFile);
+      loadModel(entry, "chair", cfg.chairFiles[selectedChair]);
+
+      // 이미지 패널
+      textureLoader.load(
+        cfg.imageFile,
+        (texture) => {
+          if (entry.disposed) { texture.dispose(); return; }
+
+          texture.colorSpace = THREE.SRGBColorSpace;
+          const w = cfg.imageWidth;
+          const h = w * texture.image.height / texture.image.width;
+
+          const plane = new THREE.Mesh(
+            new THREE.PlaneGeometry(w, h),
+            new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide })
+          );
+
+          entry.imagePlane = plane;
+          entry.imgH = h;
+          plane.userData.aspect = texture.image.height / texture.image.width;
+          plane.userData.baseWidth = w;
+          panels.add(plane);
+          layoutPanels(entry);
+        },
+        undefined,
+        () => { entry.fail.image = true; }
+      );
+    }
+
+    function applyModels(e) {
+      for (const kind of ["desk", "chair"]) {
+        const m = e.models?.[kind];
+        if (!m) continue;
+        m.scale.setScalar(cfg[kind+"Size"] / m.userData.dimension);
+        m.position.set(cfg[kind+"X"], cfg.lift + cfg[kind+"Y"], cfg[kind+"Z"]);
+        m.rotation.y = THREE.MathUtils.degToRad(cfg[kind+"Rotation"]);
+      }
+      layoutPanels(e);
+    }
+
+    function loadModel(e, kind, file) {
+      const token = ++e.tokens[kind];
+      e.fail[kind] = false;
+      gltfLoader.load(file, (gltf) => {
+        const model = gltf.scene;
+        if (e.disposed || token !== e.tokens[kind]) { disposeObject(model); return; }
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const dimension = Math.max(size.x,size.y,size.z);
+        if (!Number.isFinite(dimension) || dimension <= 0) { disposeObject(model); e.fail[kind]=true; renderStatus(); return; }
+        const centered = new THREE.Group();
+        centered.position.set(-center.x,-box.min.y,-center.z);
+        centered.add(model);
+        const fit = new THREE.Group();
+        fit.userData.dimension = dimension;
+        fit.add(centered);
+        const old = e.models[kind];
+        if (old) { old.removeFromParent(); disposeObject(old); }
+        e.models[kind] = fit;
+        e.content.add(fit);
+        applyModels(e);
+        renderStatus();
+      }, undefined, (error) => {
+        if (e.disposed || token !== e.tokens[kind]) return;
+        e.fail[kind] = true;
+        console.error(file,error);
+        renderStatus();
+      });
+    }
+
+    const settings = document.getElementById("settings");
+    document.getElementById("toggleSettings").onclick = () => { settings.hidden = !settings.hidden; };
+    function selectChair(index) {
+      selectedChair = index;
+      settings.querySelectorAll("[data-chair]").forEach(b => b.classList.toggle("selected", Number(b.dataset.chair) === index));
+      active.forEach(e => loadModel(e,"chair",cfg.chairFiles[index]));
+    }
+    function buildSettings() {
+      settings.replaceChildren();
+      const heading = document.createElement("div"); heading.textContent = "의자 선택"; settings.append(heading);
+      cfg.chairFiles.forEach((file,i) => {
+        const b = document.createElement("button"); b.textContent = `의자 ${i+1}`; b.dataset.chair=i;
+        b.classList.toggle("selected",i===selectedChair); b.onclick=()=>selectChair(i); settings.append(b);
+      });
+      const fields = [["deskSize","책상 크기",0.1,10],["chairSize","의자 크기",0.1,10],["imageWidth","이미지 가로",0.1,15],["videoWidth","영상 가로",0.1,15],
+        ["deskX","책상 좌우",-10,10],["deskZ","책상 앞뒤",-10,10],["deskY","책상 높이",-2,5],["deskRotation","책상 회전",-180,180,1],
+        ["chairX","의자 좌우",-10,10],["chairZ","의자 앞뒤",-10,10],["chairY","의자 높이",-2,5],["chairRotation","의자 회전",-180,180,1],
+        ["lift","전체 높이",-2,5],["panelOffset","패널 좌우",-10,10],["panelGap","패널 간격",0,5]];
+      fields.forEach(([key,name,min,max,step=0.05]) => {
+        const label=document.createElement("label"), input=document.createElement("input"), output=document.createElement("span");
+        input.dataset.key=key; input.type="range"; input.min=min; input.max=max; input.step=step; input.value=cfg[key];
+        output.textContent=cfg[key]; label.append(name,input,output); settings.append(label);
+        input.oninput=()=>{cfg[key]=Number(input.value); output.textContent=input.value; active.forEach(applyModels);};
+      });
+    }
+    buildSettings();
+
+    function removeEntry(id) {
+      const e = active.get(id);
+      if (!e) return;
+
+      e.disposed = true;
+      if (videoState.id === id) clearVideo();
+
+      app.scene.remove(e.root);
+      disposeObject(e.root);
+      active.delete(id);
+    }
+
+    function refresh() {
+      if (!user) return;
+
+      objects.forEach((o) => {
+        o.d = distanceM(user.lat, user.lng, o.lat, o.lng);
+
+        if (active.has(o.id)) {
+          if (o.d > cfg.unloadRadius) removeEntry(o.id);
+        } else if (o.d <= cfg.loadRadius) {
+          addEntry(o);
+        }
+      });
+
+      updateVideoTarget();
+      renderStatus();
+    }
+
+
+    // 이 페이지의 오브젝트 1개 준비 (위치는 위쪽 OBJECT_LAT, OBJECT_LNG)
+    function setupObject() {
+      const lat = num(OBJECT_LAT), lng = num(OBJECT_LNG);
+      if (!isFinite(lat) || !isFinite(lng)) {
+        throw new Error("index.html 위쪽의 OBJECT_LAT, OBJECT_LNG 에 좌표를 넣어 주세요");
+      }
+
+      objects = [{
+        id: 1,
+        lat, lng,
+        lift: cfg.lift,
+        // 모델 크기는 cfg에서 실시간 적용
+      }];
+    }
+
+
+    // 카메라 + GPS 시작
+    async function startAR() {
+
+      if (started || starting) return;
+
+      starting = true;
+
+      status.textContent = "카메라 권한 확인 중...";
+      startButton.style.display = "none";
+
+      try {
+
+        if (!("geolocation" in navigator)) {
+          throw new Error("이 브라우저는 위치 기능을 지원하지 않습니다");
+        }
+
+        setupObject();
+
+        app = new LocAR.App({
+          cameraOptions: { hFov: 80, near: 0.1, far: 1000 },
+          gpsOptions: {
+            gpsMinAccuracy: cfg.gpsMinAccuracy,
+            gpsMinDistance: cfg.gpsMinDistance
+          },
+          deviceOrientationOptions: { enabled: true, enablePermissionDialog: true }
+        });
+
+        // 조명
+        app.scene.add(new THREE.HemisphereLight(0xffffff, 0x444444, 1.5));
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 2);
+        directionalLight.position.set(1, 2, 3);
+        app.scene.add(directionalLight);
+
+        // 이미지/영상이 사용자 쪽을 바라보게 회전
+        app.scene.onBeforeRender = (renderer, scene, camera) => {
+          gestureCamera = camera; gestureCanvas = renderer.domElement;
+          camera.getWorldPosition(camWorld);
+          active.forEach((e) => {
+            e.root.getWorldPosition(objWorld);
+            e.panels.rotation.y = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z);
+          });
+        };
+
+        locar = await app.start();
+
+        locar.on("gpsupdate", (ev) => {
+          const c = ev.position.coords;
+          user = { lat: c.latitude, lng: c.longitude, acc: c.accuracy };
+          refresh();
+        });
+
+        locar.on("gpserror", (e) => {
+          status.textContent = "위치 오류: " + (e.message || e.code);
+        });
+
+        await locar.startGps();
+
+        // 필터 전 GPS 오차 (LocAR 는 기준을 통과한 값만 알려주므로 따로 받음)
+        navigator.geolocation.watchPosition(
+          (pos) => { rawAccuracy = pos.coords.accuracy; renderStatus(); },
+          () => {},
+          { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
+        );
+
+        started = true;
+        starting = false;
+
+        renderStatus();
+
+      } catch (error) {
+
+        console.error("AR 시작 오류:", error);
+
+        starting = false;
+
+        status.textContent = (error && (error.message || error.code)) || "카메라를 시작할 수 없습니다";
+        startButton.style.display = "block";
+
+      }
+
+    }
+
+
+    // Direct touch manipulation: raycast selection and horizontal-plane dragging.
+    let gestureCamera = null, gestureCanvas = null;
+    let chosen = null, gesture = null;
+    const fingers = new Map();
+    const layer = document.getElementById("gestureLayer");
+    const hint = document.getElementById("gestureHint");
+    const ray = new THREE.Raycaster();
+    function choose(kind) {
+      chosen = kind;
+      document.getElementById("pickDesk").classList.toggle("selected",kind === "desk");
+      document.getElementById("pickChair").classList.toggle("selected",kind === "chair");
+      hint.textContent = kind ? (kind === "desk" ? "책상" : "의자") + " 선택 · 드래그 / 두 손가락 확대·회전" : "책상 또는 의자를 터치해 선택";
+    }
+    document.getElementById("pickDesk").onclick = () => choose("desk");
+    document.getElementById("pickChair").onclick = () => choose("chair");
+    function setRay(p) {
+      if (!gestureCamera || !gestureCanvas) return false;
+      const r = gestureCanvas.getBoundingClientRect();
+      if (!r.width || !r.height) return false;
+      gestureCamera.updateMatrixWorld(true);
+      ray.setFromCamera(new THREE.Vector2((p.x-r.left)/r.width*2-1,1-(p.y-r.top)/r.height*2),gestureCamera);
+      return true;
+    }
+    function pick(p) {
+      if (!setRay(p)) return null;
+      const candidates=[];
+      active.forEach(e=>{ for(const kind of ["desk","chair"]) { const m=e.models?.[kind]; if(m){m.updateWorldMatrix(true,true); candidates.push({kind,m});} } });
+      let best=null;
+      for(const c of candidates){const hit=ray.intersectObject(c.m,true)[0]; if(hit && (!best || hit.distance<best.distance)) best={kind:c.kind,distance:hit.distance};}
+      return best?.kind || null;
+    }
+    function selectedEntry(){return [...active.values()].find(e=>e.models?.[chosen]);}
+    function ground(p,e,kind){
+      if(!setRay(p)) return null;
+      e.content.updateWorldMatrix(true,false);
+      const world=e.content.localToWorld(new THREE.Vector3(0,cfg.lift+cfg[kind+"Y"],0));
+      const plane=new THREE.Plane(new THREE.Vector3(0,1,0),-world.y);
+      if(Math.abs(ray.ray.direction.y)<0.025) return null;
+      const hit=ray.ray.intersectPlane(plane,new THREE.Vector3());
+      return hit ? e.content.worldToLocal(hit) : null;
+    }
+    function pair(){const [a,b]=[...fingers.values()];return {distance:Math.max(1,Math.hypot(b.x-a.x,b.y-a.y)),angle:Math.atan2(b.y-a.y,b.x-a.x)};}
+    function rebase(){
+      const e=selectedEntry(); gesture=null;
+      if(!e || !fingers.size) return;
+      const kind=chosen;
+      if(fingers.size===1){const p=[...fingers.values()][0];gesture={kind,e,point:ground(p,e,kind),x:cfg[kind+"X"],z:cfg[kind+"Z"]};}
+      else {const q=pair();gesture={kind,e,...q,size:cfg[kind+"Size"],rotation:cfg[kind+"Rotation"]};}
+    }
+    function syncGesture(){
+      active.forEach(applyModels);
+      settings.querySelectorAll("input[data-key]").forEach(input=>{input.value=cfg[input.dataset.key];input.nextElementSibling.textContent=Number(cfg[input.dataset.key]).toFixed(2);});
+    }
+    layer.addEventListener("pointerdown",ev=>{
+      if(fingers.size>=2 || (ev.pointerType==="mouse" && ev.button!==0)) return;
+      ev.preventDefault();
+      const p={x:ev.clientX,y:ev.clientY};
+      if(!fingers.size){const hit=pick(p);if(hit) choose(hit);}
+      if(!selectedEntry()) return;
+      fingers.set(ev.pointerId,p);layer.setPointerCapture(ev.pointerId);rebase();
+    });
+    layer.addEventListener("pointermove",ev=>{
+      if(!fingers.has(ev.pointerId)) return;
+      ev.preventDefault();fingers.set(ev.pointerId,{x:ev.clientX,y:ev.clientY});
+      if(!gesture || gesture.e.disposed) return;
+      const g=gesture,k=g.kind;
+      if(fingers.size===1){const p=ground([...fingers.values()][0],g.e,k);if(!p || !g.point) return;
+        cfg[k+"X"]=THREE.MathUtils.clamp(g.x+p.x-g.point.x,-10,10);
+        cfg[k+"Z"]=THREE.MathUtils.clamp(g.z+p.z-g.point.z,-10,10);
+      }else{const q=pair();cfg[k+"Size"]=THREE.MathUtils.clamp(g.size*q.distance/g.distance,0.1,10);
+        const angle=THREE.MathUtils.radToDeg(q.angle-g.angle);cfg[k+"Rotation"]=THREE.MathUtils.euclideanModulo(g.rotation-angle+180,360)-180;
+      }syncGesture();
+    });
+    function endFinger(ev){if(fingers.delete(ev.pointerId)) rebase();}
+    for(const event of ["pointerup","pointercancel","lostpointercapture"]) layer.addEventListener(event,endFinger);
+    window.addEventListener("blur",()=>{fingers.clear();gesture=null;});
+
+    startAR();
+
+    // 실패했을 때 다시 시작
+    startButton.addEventListener("click", () => location.reload());
+
+
+    // 초기화
+    document.getElementById("reset").addEventListener("click", () => { fingers.clear(); gesture=null; choose(null); Object.assign(cfg, defaults); selectedChair=0; buildSettings(); active.forEach(e=>{applyModels(e); loadModel(e,"chair",cfg.chairFiles[0]);}); });
+
+  </script>
+</body>
+</html>
